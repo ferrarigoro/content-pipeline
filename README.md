@@ -43,7 +43,3 @@ Los resultados generados estarán disponibles en el directorio `output/`.
 ## Licencia
 
 ISC
-
----
-
-La recopilación y redistribución de información debe realizarse respetando las condiciones de uso y los permisos correspondientes a cada fuente.
