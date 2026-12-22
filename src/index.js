@@ -7,6 +7,7 @@ const {
 } = require('./scrapers/meetingsScraper');
 const {
   resetSongsCache,
+  getSongCatalogDrift,
   scrapeSongsMap,
   resolveOrderedSongs,
 } = require('./scrapers/songsScraper');
@@ -188,6 +189,23 @@ async function main() {
         await saveJson(vymFile, finalVymModel);
         contentHashes[vymFile] = computeContentHash(finalVymModel);
       }
+    }
+
+    const songDrift = getSongCatalogDrift();
+    if (songDrift.length > 0) {
+      const summary = songDrift
+        .map((d) =>
+          d.status === 'missing_in_catalog'
+            ? `#${d.number} (nueva)`
+            : `#${d.number} (${d.changedFields.join('/')})`
+        )
+        .join(', ');
+      console.warn(
+        `\n🔔 Se detectaron ${songDrift.length} canción(es) desactualizada(s) respecto a songs_catalog.json: ${summary}`
+      );
+      console.warn(
+        '   Sugerencia: ejecutar `npm run sync:songs -- --out ../jwwatch-database/Songs/songs_catalog.json` para actualizar el respaldo.'
+      );
     }
 
     // ==========================================

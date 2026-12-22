@@ -62,6 +62,13 @@ npm run build:quiz -- --quiz-dir ../jwwatch-database/Quiz
 
 # Auditar todos los paquetes del Quiz incluyendo borradores (sin escribir archivos)
 npm run validate:quiz -- --quiz-dir ../jwwatch-database/Quiz --include-unpublished
+
+# Sincronizar/generar el catálogo de respaldo de canciones (letras + duraciones) en jwwatch-database
+npm run sync:songs -- --out ../jwwatch-database/Songs/songs_catalog.json
+
+# Actualizar solo canciones faltantes o solo duraciones en el catálogo existente
+npm run sync:songs -- --out ../jwwatch-database/Songs/songs_catalog.json --only-missing
+npm run sync:songs -- --out ../jwwatch-database/Songs/songs_catalog.json --durations-only
 ```
 
 ## Variables de entorno opcionales
@@ -69,6 +76,7 @@ npm run validate:quiz -- --quiz-dir ../jwwatch-database/Quiz --include-unpublish
 | Variable | Descripción |
 |---|---|
 | `QUIZ_DATA_DIR` | Ruta alternativa a la carpeta `Quiz/` de `jwwatch-database` (por defecto `./private_data/Quiz`). |
+| `SONGS_CATALOG_PATH` | Ruta alternativa al catálogo de respaldo `songs_catalog.json` (por defecto `./private_data/Songs/songs_catalog.json`). |
 | `REQUIRE_QUIZ_DATA` | Si es `true`, falla si no existe `QUIZ_DATA_DIR` (activo por defecto cuando `CI=true`). |
 | `MEMORIAL_DATES_URL` | Sobreescribe la URL HTTPS de `jw.org` para extraer fechas de próximas Conmemoraciones. |
 | `MALLOC_ARENA_MAX` | Recomendado en `2` en entornos Linux/glibc para reducir fragmentación de memoria con Sharp. |
