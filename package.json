@@ -1,10 +1,16 @@
 {
   "name": "jwwatch-scraper-backend",
   "version": "1.0.0",
-  "description": "",
-  "main": "index.js",
+  "description": "Pipeline automatizado de extracción de contenido, metadatos y compilación del Quiz para GitHub Pages.",
+  "main": "src/index.js",
+  "engines": {
+    "node": ">=22.12.0"
+  },
   "scripts": {
-    "start": "node src/index.js"
+    "start": "node src/index.js",
+    "build:quiz": "node src/scripts/buildQuiz.js",
+    "validate:quiz": "node src/scripts/buildQuiz.js --dry-run",
+    "test": "node --test"
   },
   "keywords": [],
   "author": "",

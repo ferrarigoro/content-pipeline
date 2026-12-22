@@ -19,13 +19,22 @@ concurrency:
 jobs:
   scrape:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      MALLOC_ARENA_MAX: '2'
     steps:
       - name: Checkout del código
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Descargar Banco de Preguntas Privado
-        run: |
-          git clone https://${{ secrets.DATA_REPO_TOKEN }}@github.com/ferrarigoro/jwwatch-database.git ./private_data
+        uses: actions/checkout@v7
+        with:
+          repository: ferrarigoro/jwwatch-database
+          token: ${{ secrets.DATA_REPO_TOKEN }}
+          path: private_data
+          persist-credentials: false
 
       - name: Configurar Node.js
         uses: actions/setup-node@v7
@@ -36,7 +45,10 @@ jobs:
       - name: Instalar dependencias
         run: npm ci
 
-      - name: Ejecutar Scraper
+      - name: Ejecutar pruebas unitarias
+        run: npm test
+
+      - name: Ejecutar Scraper y Compilador del Quiz
         run: npm start
 
       - name: Configurar GitHub Pages
@@ -49,6 +61,7 @@ jobs:
 
   deploy:
     needs: scrape
+    timeout-minutes: 10
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}

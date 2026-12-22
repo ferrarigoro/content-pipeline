@@ -1,375 +1,565 @@
-// src/scrapers/meetingsScraper.js
+const { gotoWithRetry } = require('../utils/browserHelper');
 
-async function scrapeWatchtowerLink(page, url) {
-    console.log(`Buscando enlace de La Atalaya en: ${url}`);
-    await page.goto(url, { waitUntil: 'domcontentloaded' });
+const MAX_PARAGRAPH_RANGE_SPAN = 50;
+const MAX_PARAGRAPH_NUMBER = 200;
 
-    return await page.evaluate(() => {
-        const result = { weekRange: "", link: "", hasArticle: false };
-        const headerStrong = document.querySelector('header strong');
-        const h1 = document.querySelector('h1');
+/**
+ * Expande prefijos numéricos de preguntas de La Atalaya (ej. "1-3.", "4, 5.", "1–3, 5.")
+ * con límites defensivos para evitar expansiones descontroladas ante texto anómalo.
+ */
+function expandQuestionParagraphs(text) {
+  if (typeof text !== 'string' || !text.trim()) return [];
 
-        if (headerStrong) {
-            const fullDate = headerStrong.innerText.trim();
-            result.weekRange = fullDate.replace(/\s+de\s+\d{4}/i, '').trim();
-        } else if (h1) {
-            result.weekRange = h1.innerText.trim();
+  const rawNumbersMatch = text.trim().match(/^(\d+(?:[\s\u00A0,\-\u2013\u2014]+\d+)*)\./);
+  if (!rawNumbersMatch) return [];
+
+  const numStr = rawNumbersMatch[1]
+    .replace(/[\u2013\u2014]/g, '-')
+    .replace(/[^\d,\-]/g, '');
+
+  const paragraphs = [];
+  const seen = new Set();
+  const parts = numStr.split(',');
+
+  for (const part of parts) {
+    if (!part) continue;
+
+    if (part.includes('-')) {
+      const bounds = part.split('-');
+      if (bounds.length !== 2) continue;
+      const start = parseInt(bounds[0], 10);
+      const end = parseInt(bounds[1], 10);
+
+      if (
+        Number.isInteger(start) &&
+        Number.isInteger(end) &&
+        start >= 1 &&
+        start <= end &&
+        end <= MAX_PARAGRAPH_NUMBER &&
+        end - start <= MAX_PARAGRAPH_RANGE_SPAN
+      ) {
+        for (let i = start; i <= end; i++) {
+          if (!seen.has(i)) {
+            seen.add(i);
+            paragraphs.push(i);
+          }
         }
+      }
+    } else {
+      const n = parseInt(part, 10);
+      if (Number.isInteger(n) && n >= 1 && n <= MAX_PARAGRAPH_NUMBER && !seen.has(n)) {
+        seen.add(n);
+        paragraphs.push(n);
+      }
+    }
+  }
 
-        const headers = document.querySelectorAll('h2');
-        for (let i = 0; i < headers.length; i++) {
-            if (headers[i].innerText.toLowerCase().includes('atalaya')) {
-                let sibling = headers[i].nextElementSibling;
-                while (sibling) {
-                    if (sibling.tagName === 'UL' || sibling.classList.contains('directory')) {
-                        const aTag = sibling.querySelector('a');
-                        if (aTag && aTag.href && aTag.href.includes('/wol/d/')) {
-                            result.link = aTag.href;
-                            result.hasArticle = true;
-                            break;
-                        }
-                    }
-                    sibling = sibling.nextElementSibling;
-                }
-                break;
-            }
-        }
-        return result;
-    });
+  return paragraphs;
 }
 
-async function scrapeWatchtowerData(page, url) {
-    console.log(`Extrayendo artículo de La Atalaya: ${url}`);
-    await page.goto(url, { waitUntil: 'domcontentloaded' });
+/**
+ * Extrae el texto restante de la primera línea de un ítem numerado de Vida y Ministerio
+ * sin perder la duración "(N mins.)" cuando el título no lleva dos puntos.
+ */
+function stripMidweekTitleFromFirstLine(rawLine, cleanTitle) {
+  let line = String(rawLine || '').replace(/^\d+\.\s*/, '').trim();
+  const title = String(cleanTitle || '').trim();
 
-    return await page.evaluate(() => {
-        function getText(el) { return el ? el.innerText.trim() : ''; }
+  if (title && line.toLowerCase().startsWith(title.toLowerCase())) {
+    line = line.slice(title.length).trim();
+  } else {
+    // Solo cortar por ":" si aparece antes de cualquier duración "(N min"
+    const colonIdx = line.indexOf(':');
+    const durationIdx = line.search(/\(\d+\s*min/i);
+    if (colonIdx !== -1 && (durationIdx === -1 || colonIdx < durationIdx)) {
+      line = line.slice(colonIdx + 1).trim();
+    }
+  }
 
-        const title = getText(document.querySelector('h1'));
-        const song1 = getText(document.getElementById('tt4'));
-        const themeScrp = getText(document.getElementById('tt8'));
-        const theme = getText(document.getElementById('tt10')).replace(/^TEMA\s*/i, '').trim();
+  return line.replace(/^[:\-]\s*/, '').trim();
+}
 
-        let weekRange = "";
-        const strongs = document.querySelectorAll('header strong');
-        for (let i = 0; i < strongs.length; i++) {
-            const txt = strongs[i].innerText.trim();
-            if (/\d/.test(txt) && txt.toUpperCase().includes('DE')) {
-                weekRange = txt.replace(/[\s\u00A0]+de[\s\u00A0]+\d{4}/i, '').trim();
-                break;
-            }
+/**
+ * Detecta si un enlace de Vida y Ministerio corresponde a un video, cubriendo tanto
+ * enlaces explícitos ("video") como enlaces de JW Finder multimedia (lank=pub-mwbv_, pub-jwb, etc.).
+ */
+function isVideoLink(href, linkText = '') {
+  if (!href || typeof href !== 'string') return false;
+  const lowerHref = href.toLowerCase();
+  const lowerText = String(linkText || '').toLowerCase();
+
+  if (lowerHref.includes('video') || lowerText.includes('video')) {
+    return true;
+  }
+
+  if (
+    lowerHref.includes('jw.org/finder') &&
+    /[?&]lank=(?:pub-mwbv|pub-jwb|pub-jwbcov|pub-jwbm|pub-osg|docid-)/i.test(lowerHref)
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Extrae los enlaces de La Atalaya y Vida y Ministerio en una ÚNICA navegación por semana.
+ */
+async function scrapeWeeklyMeetingLinks(page, url) {
+  console.log(`Buscando enlaces de reuniones de la semana en: ${url}`);
+  await gotoWithRetry(page, url, { label: `reuniones semana (${url})` });
+
+  return await page.evaluate(() => {
+    const cleanText = (el) =>
+      el ? (el.innerText || el.textContent || '').replace(/[\s\u00A0]+/g, ' ').trim() : '';
+
+    const result = {
+      weekRange: '',
+      watchtower: { link: '', hasArticle: false },
+      midweek: { link: '', hasMeeting: false },
+    };
+
+    const headerStrong = document.querySelector('header strong');
+    const h1 = document.querySelector('h1');
+
+    if (headerStrong) {
+      const fullDate = cleanText(headerStrong);
+      result.weekRange = fullDate.replace(/[\s\u00A0]+de[\s\u00A0]+\d{4}/i, '').trim();
+    } else if (h1) {
+      result.weekRange = cleanText(h1);
+    }
+
+    function findFirstWolDocumentLinkAfter(headerEl) {
+      let sibling = headerEl.nextElementSibling;
+      while (sibling) {
+        const tag = sibling.tagName.toUpperCase();
+        if (tag === 'H2') break;
+        if (tag === 'UL' || sibling.classList.contains('directory') || sibling.querySelector('a[href*="/wol/d/"]')) {
+          const aTag = sibling.querySelector('a[href*="/wol/d/"]');
+          if (aTag && aTag.href) {
+            return aTag.href;
+          }
         }
+        sibling = sibling.nextElementSibling;
+      }
+      return '';
+    }
 
-        let song2 = getText(document.getElementById('tt37'));
-        if (!song2.includes('CANCIÓN')) {
-            const allP = document.querySelectorAll('p');
-            for (let i = allP.length - 1; i >= 0; i--) {
-                if (allP[i].innerText.includes('CANCIÓN')) {
-                    song2 = allP[i].innerText.trim();
-                    break;
-                }
-            }
+    const headers = document.querySelectorAll('h2');
+    for (let i = 0; i < headers.length; i++) {
+      const headingText = cleanText(headers[i]).toLowerCase();
+
+      if (!result.watchtower.hasArticle && headingText.includes('atalaya')) {
+        const link = findFirstWolDocumentLinkAfter(headers[i]);
+        if (link) {
+          result.watchtower = { link, hasArticle: true };
         }
-
-        const reviewItems = [];
-        let reviewTitle = "";
-        const teachBlock = document.querySelector('.blockTeach');
-
-        if (teachBlock) {
-            const heading = teachBlock.querySelector('h2, h3, h4');
-            reviewTitle = heading ? getText(heading) : "¿Qué respondería?";
-
-            let items = teachBlock.querySelectorAll('li');
-            if (items.length === 0) items = teachBlock.querySelectorAll('p');
-
-            let count = 0;
-            for (let k = 0; k < items.length && count < 3; k++) {
-                const txt = getText(items[k]);
-                if (txt.length > 5 && txt !== reviewTitle && !txt.toLowerCase().includes('canción')) {
-                    reviewItems.push(txt.split(/\s*Respuesta/i)[0].trim());
-                    count++;
-                }
-            }
-            teachBlock.parentNode.removeChild(teachBlock);
+      } else if (!result.midweek.hasMeeting && headingText.includes('ministerio')) {
+        const link = findFirstWolDocumentLinkAfter(headers[i]);
+        if (link) {
+          result.midweek = { link, hasMeeting: true };
         }
+      }
+    }
 
-        const blocks = [];
-        const articleContainer = document.querySelector('.article') || document.querySelector('.bodyTxt') || document.body;
+    return result;
+  });
+}
 
-        // 1. Actualizamos los selectores
-        const elements = articleContainer.querySelectorAll('h2, h3, figure, p.qu');
-
-        for (let j = 0; j < elements.length; j++) {
-            const el = elements[j];
-            const tag = el.tagName.toUpperCase();
-
-            if (tag === 'H2' || tag === 'H3') {
-                const text = getText(el);
-                if (text.length > 0 && text !== title) {
-                    // 2. Diferenciar si es un título de recuadro
-                    const isBox = el.closest('.boxSupplement') !== null;
-                    blocks.push({
-                        type: isBox ? 'boxTitle' : 'subtitle',
-                        content: text
-                    });
-                }
-            } else if (tag === 'FIGURE') {
-                const img = el.querySelector('img');
-                if (img) {
-                    const src = img.src || img.getAttribute('data-img-uri') || '';
-                    // 3. Extraer el figcaption
-                    const figcaption = el.querySelector('figcaption');
-                    const captionText = figcaption ? getText(figcaption) : null;
-
-                    if (src) {
-                        blocks.push({
-                            type: 'image',
-                            url: src,
-                            caption: captionText
-                        });
-                    }
-                }
-            } else if (tag === 'P' && el.classList.contains('qu')) {
-                const text = getText(el);
-                let paragraphsArr = [];
-
-                // 4. Regex mejorado: permite 1 o más caracteres de separación (espacios, comas, guiones) entre los dígitos
-                const rawNumbersMatch = text.match(/^(\d+(?:[\s\u00A0,\-\u2013\u2014]+\d+)*)\./);
-
-                if (rawNumbersMatch) {
-                    // Normalizamos distintos tipos de guiones a un guion simple "-"
-                    // y eliminamos de tajo cualquier carácter que no sea un número, una coma o un guion
-                    const numStr = rawNumbersMatch[1]
-                        .replace(/[\u2013\u2014]/g, '-')
-                        .replace(/[^\d,\-]/g, '');
-
-                    const parts = numStr.split(',');
-
-                    for (let p = 0; p < parts.length; p++) {
-                        const part = parts[p];
-                        if (part.includes('-')) {
-                            // Es un rango (ej. 1-3). Expandimos el rango.
-                            const bounds = part.split('-');
-                            const start = parseInt(bounds[0], 10);
-                            const end = parseInt(bounds[1], 10);
-
-                            // Previene errores si el rango está mal formateado (ej. "3-")
-                            if (!isNaN(start) && !isNaN(end)) {
-                                for (let i = start; i <= end; i++) {
-                                    paragraphsArr.push(i);
-                                }
-                            }
-                        } else if (part) {
-                            // Es un número individual
-                            paragraphsArr.push(parseInt(part, 10));
-                        }
-                    }
-                }
-
-                blocks.push({
-                    type: 'question',
-                    paragraphs: paragraphsArr,
-                    content: text
-                });
-            }
-        }
-
-        return { title, weekRange, themeScripture: themeScrp, theme, song1, song2, source: "", contentBlocks: blocks, reviewTitle, reviewItems };
-    });
+// Wrappers retrocompatibles por si algún caller externo los importa directamente
+async function scrapeWatchtowerLink(page, url) {
+  const weekly = await scrapeWeeklyMeetingLinks(page, url);
+  return { weekRange: weekly.weekRange, ...weekly.watchtower };
 }
 
 async function scrapeMidweekLink(page, url) {
-    console.log(`Buscando enlace de Vida y Ministerio en: ${url}`);
-    await page.goto(url, { waitUntil: 'domcontentloaded' });
+  const weekly = await scrapeWeeklyMeetingLinks(page, url);
+  return { ...weekly.midweek };
+}
 
-    return await page.evaluate(() => {
-        const result = { link: "", hasMeeting: false };
-        const headers = document.querySelectorAll('h2');
-        for (let i = 0; i < headers.length; i++) {
-            if (headers[i].innerText.toLowerCase().includes('ministerio')) {
-                let sibling = headers[i].nextElementSibling;
-                while (sibling) {
-                    if (sibling.tagName === 'UL' || sibling.classList.contains('directory')) {
-                        const aTag = sibling.querySelector('a');
-                        if (aTag && aTag.href && aTag.href.includes('/wol/d/')) {
-                            result.link = aTag.href;
-                            result.hasMeeting = true;
-                            break;
-                        }
-                    }
-                    sibling = sibling.nextElementSibling;
-                }
-                break;
-            }
+async function scrapeWatchtowerData(page, url) {
+  console.log(`Extrayendo artículo de La Atalaya: ${url}`);
+  await gotoWithRetry(page, url, { label: `La Atalaya (${url})` });
+
+  const rawData = await page.evaluate(() => {
+    const getText = (el) => (el ? (el.innerText || el.textContent || '').trim() : '');
+    const songPattern = /canci[oó]n\s+\d+/i;
+
+    const articleContainer =
+      document.querySelector('.article') || document.querySelector('.bodyTxt') || document.body;
+
+    const title = getText(document.querySelector('article h1, .article h1, h1'));
+
+    // --- Selectores semánticos PRIMARIOS (resistentes a cambios en #ttN) ---
+    const allParagraphs = Array.from(articleContainer.querySelectorAll('p'));
+    const songMatches = [];
+    for (const p of allParagraphs) {
+      const txt = getText(p);
+      if (songPattern.test(txt) && txt.length <= 120) {
+        songMatches.push(txt);
+      }
+    }
+
+    let song1 = songMatches[0] || '';
+    if (!song1) {
+      const tt4Text = getText(document.getElementById('tt4'));
+      if (songPattern.test(tt4Text)) song1 = tt4Text;
+    }
+
+    let song2 = songMatches.length > 1 ? songMatches[songMatches.length - 1] : '';
+    if (!song2) {
+      const tt37Text = getText(document.getElementById('tt37'));
+      if (songPattern.test(tt37Text) && tt37Text !== song1) song2 = tt37Text;
+    }
+
+    const themeScrpEl =
+      articleContainer.querySelector('.themeScrp') || document.getElementById('tt8');
+    const themeScrp = getText(themeScrpEl);
+
+    let theme = '';
+    const themeCandidate =
+      articleContainer.querySelector('.theme') ||
+      allParagraphs.find((p) => /^tema\b/i.test(getText(p))) ||
+      document.getElementById('tt10');
+    if (themeCandidate) {
+      theme = getText(themeCandidate).replace(/^tema\s*:?\s*/i, '').trim();
+    }
+
+    let weekRange = '';
+    const strongs = document.querySelectorAll('header strong');
+    for (let i = 0; i < strongs.length; i++) {
+      const txt = getText(strongs[i]);
+      if (/\d/.test(txt) && txt.toUpperCase().includes('DE')) {
+        weekRange = txt.replace(/[\s\u00A0]+de[\s\u00A0]+\d{4}/i, '').trim();
+        break;
+      }
+    }
+
+    // --- Recuadro de repaso (lectura no destructiva: sin removeChild) ---
+    const reviewItems = [];
+    let reviewTitle = '';
+    const teachBlock = document.querySelector('.blockTeach');
+
+    if (teachBlock) {
+      const heading = teachBlock.querySelector('h2, h3, h4');
+      reviewTitle = heading ? getText(heading) : '¿Qué respondería?';
+
+      let items = teachBlock.querySelectorAll('li');
+      if (items.length === 0) items = teachBlock.querySelectorAll('p');
+
+      let count = 0;
+      for (let k = 0; k < items.length && count < 3; k++) {
+        const txt = getText(items[k]);
+        if (txt.length > 5 && txt !== reviewTitle && !songPattern.test(txt)) {
+          reviewItems.push(txt.split(/\s*Respuesta/i)[0].trim());
+          count++;
         }
-        return result;
-    });
+      }
+    }
+
+    const blocks = [];
+    const elements = articleContainer.querySelectorAll('h2, h3, figure, p.qu');
+
+    for (let j = 0; j < elements.length; j++) {
+      const el = elements[j];
+      // Excluir elementos pertenecientes al recuadro de repaso sin mutar el DOM
+      if (el.closest('.blockTeach') !== null) continue;
+
+      const tag = el.tagName.toUpperCase();
+
+      if (tag === 'H2' || tag === 'H3') {
+        const text = getText(el);
+        if (text.length > 0 && text !== title) {
+          const isBox = el.closest('.boxSupplement') !== null;
+          blocks.push({
+            type: isBox ? 'boxTitle' : 'subtitle',
+            content: text,
+          });
+        }
+      } else if (tag === 'FIGURE') {
+        const img = el.querySelector('img');
+        if (img) {
+          const src = img.src || img.getAttribute('data-img-uri') || '';
+          const figcaption = el.querySelector('figcaption');
+          const captionText = figcaption ? getText(figcaption) : null;
+
+          if (src) {
+            blocks.push({
+              type: 'image',
+              url: src,
+              caption: captionText,
+            });
+          }
+        }
+      } else if (tag === 'P' && el.classList.contains('qu')) {
+        const text = getText(el);
+        blocks.push({
+          type: 'question',
+          content: text,
+        });
+      }
+    }
+
+    return {
+      title,
+      weekRange,
+      themeScripture: themeScrp,
+      theme,
+      song1,
+      song2,
+      source: '',
+      contentBlocks: blocks,
+      reviewTitle,
+      reviewItems,
+    };
+  });
+
+  // Expandir los números de párrafo en Node con nuestra función pura y testeada
+  rawData.contentBlocks = rawData.contentBlocks.map((block) => {
+    if (block.type === 'question') {
+      return {
+        type: 'question',
+        paragraphs: expandQuestionParagraphs(block.content),
+        content: block.content,
+      };
+    }
+    return block;
+  });
+
+  return rawData;
 }
 
 async function scrapeMidweekData(page, url) {
-    console.log(`Extrayendo datos de Vida y Ministerio: ${url}`);
-    await page.goto(url, { waitUntil: 'domcontentloaded' });
+  console.log(`Extrayendo datos de Vida y Ministerio: ${url}`);
+  await gotoWithRetry(page, url, { label: `Vida y Ministerio (${url})` });
 
-    return await page.evaluate(() => {
-        function getText(el) { return el ? (el.innerText || el.textContent).replace(/\s+/g, ' ').trim() : ''; }
+  const rawData = await page.evaluate(() => {
+    const getText = (el) =>
+      el ? (el.innerText || el.textContent || '').replace(/[\s\u00A0]+/g, ' ').trim() : '';
 
-        function extractMedia(element, obj, prepend) {
-            if (!element) return;
-            const links = element.querySelectorAll('a');
-            for (let v = 0; v < links.length; v++) {
-                const href = links[v].href;
-                if (href && (href.toLowerCase().includes('video') || getText(links[v]).toLowerCase().includes('video'))) {
-                    if (prepend) obj.videos.unshift(href); else obj.videos.push(href);
-                }
+    function extractMedia(element, obj, prepend) {
+      if (!element) return;
+      const links = element.querySelectorAll('a');
+      for (let v = 0; v < links.length; v++) {
+        const href = links[v].href;
+        if (href) {
+          const entry = { href, text: getText(links[v]) };
+          if (prepend) obj.rawLinks.unshift(entry);
+          else obj.rawLinks.push(entry);
+        }
+      }
+      const imgs = element.querySelectorAll('img');
+      for (let i = 0; i < imgs.length; i++) {
+        const src = imgs[i].src || imgs[i].getAttribute('data-img-uri');
+        if (src) {
+          if (prepend) obj.images.unshift({ type: 'image', url: src });
+          else obj.images.push({ type: 'image', url: src });
+        }
+      }
+    }
+
+    const result = { weekRange: '', bibleReading: '', songs: [], treasures: [], ministry: [], life: [] };
+    let currentSection = 0;
+    const allElements = document.querySelectorAll('h1, h2, h3, h4, strong, p.themeScrp');
+    const processedNums = new Set();
+    let passedH1 = false;
+
+    for (let i = 0; i < allElements.length; i++) {
+      const el = allElements[i];
+      const txt = getText(el);
+      if (!txt) continue;
+
+      if (el.tagName === 'H1') {
+        result.weekRange = txt;
+        passedH1 = true;
+        continue;
+      }
+
+      if (passedH1 && result.bibleReading === '' && result.songs.length === 0) {
+        const lower = txt.toLowerCase();
+        if (
+          !lower.includes('canción') &&
+          !lower.includes('cancion') &&
+          !lower.includes('tesoros') &&
+          !lower.includes('semana') &&
+          txt !== result.weekRange &&
+          txt.length > 3
+        ) {
+          result.bibleReading = txt;
+          continue;
+        }
+      }
+
+      if (el.tagName === 'H2') {
+        const lower = txt.toLowerCase();
+        if (lower.includes('maestros')) currentSection = 1;
+        if (lower.includes('vida cristiana')) currentSection = 2;
+        continue;
+      }
+
+      const songRegex = /canci[oó]n\s+\d+/i;
+      if (songRegex.test(txt)) {
+        let cleanSong = txt;
+        if (txt.includes('|')) {
+          const parts = txt.split('|');
+          for (let p = 0; p < parts.length; p++) {
+            if (songRegex.test(parts[p])) {
+              cleanSong = parts[p].trim();
+              break;
             }
-            const imgs = element.querySelectorAll('img');
-            for (let i = 0; i < imgs.length; i++) {
-                const src = imgs[i].src || imgs[i].getAttribute('data-img-uri');
-                if (src) {
-                    if (prepend) obj.images.unshift({ type: 'image', url: src }); else obj.images.push({ type: 'image', url: src });
-                }
-            }
+          }
+        } else {
+          cleanSong = cleanSong.trim();
         }
 
-        const result = { weekRange: '', bibleReading: '', songs: [], treasures: [], ministry: [], life: [] };
-        let currentSection = 0;
-        const allElements = document.querySelectorAll('h1, h2, h3, h4, strong, p.themeScrp');
-        const processedNums = [];
-        let passedH1 = false;
+        const songNumMatch = cleanSong.match(/\d+/);
+        if (songNumMatch) cleanSong = songNumMatch[0];
 
-        for (let i = 0; i < allElements.length; i++) {
-            const el = allElements[i];
-            const txt = getText(el);
-            if (!txt) continue;
-
-            if (el.tagName === 'H1') {
-                result.weekRange = txt;
-                passedH1 = true;
-                continue;
-            }
-
-            if (passedH1 && result.bibleReading === '' && result.songs.length === 0) {
-                const lower = txt.toLowerCase();
-                if (!lower.includes('canción') && !lower.includes('tesoros') && !lower.includes('semana') && txt !== result.weekRange && txt.length > 3) {
-                    result.bibleReading = txt;
-                    continue;
-                }
-            }
-
-            if (el.tagName === 'H2') {
-                const lower = txt.toLowerCase();
-                if (lower.includes('maestros')) currentSection = 1;
-                if (lower.includes('vida cristiana')) currentSection = 2;
-                continue;
-            }
-
-            const songRegex = /canción\s+\d+/i;
-            if (songRegex.test(txt)) {
-                let cleanSong = txt;
-                if (txt.includes('|')) {
-                    const parts = txt.split('|');
-                    for (let p = 0; p < parts.length; p++) {
-                        if (songRegex.test(parts[p])) { cleanSong = parts[p].trim(); break; }
-                    }
-                } else { cleanSong = cleanSong.trim(); }
-
-                const songNumMatch = cleanSong.match(/\d+/);
-                if (songNumMatch) cleanSong = songNumMatch[0];
-
-                if (result.songs.length === 0 || result.songs[result.songs.length - 1] !== cleanSong) {
-                    result.songs.push(cleanSong);
-                }
-                continue;
-            }
-
-            const match = txt.match(/^(\d+)\.\s*(.*)/);
-            if (match) {
-                const num = parseInt(match[1]);
-                const cleanTitle = match[2];
-                if (processedNums.indexOf(num) !== -1) continue;
-                processedNums.push(num);
-
-                let container = el;
-                if (el.tagName === 'STRONG') container = el.parentElement;
-
-                const itemObj = { number: num, title: cleanTitle, duration: null, extra: "", videos: [], images: [] };
-
-                if (num === 1) {
-                    let prev = container.previousElementSibling;
-                    while (prev && !['H1', 'H2', 'H3', 'H4'].includes(prev.tagName)) {
-                        if (prev.querySelector('strong') && getText(prev.querySelector('strong')).match(/^\d+\./)) break;
-                        extractMedia(prev, itemObj, true);
-                        prev = prev.previousElementSibling;
-                    }
-                }
-
-                const extraParts = [];
-                function processLines(rawText, isFirstContainer) {
-                    const lines = rawText.split('\n');
-                    for (let l = 0; l < lines.length; l++) {
-                        let line = lines[l].trim().replace(/\s{2,}/g, ' ');
-                        if (!line) continue;
-                        if (isFirstContainer && l === 0) {
-                            const titleMatch = line.match(/^\d+\.\s*([^:]+):?(.*)/);
-                            if (titleMatch) {
-                                line = titleMatch[2].trim();
-                            } else {
-                                line = line.replace(/^\d+\.\s*/, '');
-                                if (line.startsWith(cleanTitle)) line = line.substring(cleanTitle.length).trim();
-                            }
-                            if (line.startsWith(':') || line.startsWith('-')) line = line.substring(1).trim();
-                        }
-                        line = line.replace(/\bRespuesta\b:?/ig, '').trim();
-                        if (!line) continue;
-                        if ((line.startsWith('¿') || line.endsWith('?')) && !line.startsWith('•')) line = '• ' + line;
-                        extraParts.push(line);
-                    }
-                }
-
-                processLines(container.innerText || container.textContent || '', true);
-                extractMedia(container, itemObj, false);
-
-                let sibling = container.nextElementSibling;
-                while (sibling && !['H1', 'H2', 'H3', 'H4'].includes(sibling.tagName)) {
-                    if (sibling.querySelector('strong') && getText(sibling.querySelector('strong')).match(/^\d+\./)) break;
-                    const sibLower = getText(sibling).toLowerCase();
-                    if (sibLower.includes('seamos mejores maestros') || sibLower.includes('nuestra vida cristiana')) break;
-                    processLines(sibling.innerText || sibling.textContent || '', false);
-                    extractMedia(sibling, itemObj, false);
-                    sibling = sibling.nextElementSibling;
-                }
-
-                itemObj.videos = [...new Set(itemObj.videos)];
-                const uniqueImages = [];
-                const seenUrls = new Set();
-                for (let imgIdx = 0; imgIdx < itemObj.images.length; imgIdx++) {
-                    const imgUrl = itemObj.images[imgIdx].url;
-                    if (!seenUrls.has(imgUrl)) {
-                        seenUrls.add(imgUrl);
-                        uniqueImages.push(itemObj.images[imgIdx]);
-                    }
-                }
-                itemObj.images = uniqueImages;
-
-                let extraInfo = extraParts.join('\n\n').trim();
-                if (extraInfo.toLowerCase().includes('seamos mejores maestros')) extraInfo = extraInfo.split(/seamos mejores maestros/i)[0].trim();
-                if (extraInfo.toLowerCase().includes('nuestra vida cristiana')) extraInfo = extraInfo.split(/nuestra vida cristiana/i)[0].trim();
-
-                const timeMatch = extraInfo.match(/^\((\d+)\s*min(?:s)?\.?\)/i);
-                if (timeMatch) {
-                    itemObj.duration = timeMatch[1].trim();
-                    extraInfo = extraInfo.replace(timeMatch[0], '').trim();
-                    if (extraInfo.startsWith(':') || extraInfo.startsWith('-')) extraInfo = extraInfo.substring(1).trim();
-                }
-                itemObj.extra = extraInfo;
-
-                if (currentSection === 0) result.treasures.push(itemObj);
-                else if (currentSection === 1) result.ministry.push(itemObj);
-                else if (currentSection === 2) result.life.push(itemObj);
-            }
+        if (result.songs.length === 0 || result.songs[result.songs.length - 1] !== cleanSong) {
+          result.songs.push(cleanSong);
         }
-        return result;
+        continue;
+      }
+
+      const match = txt.match(/^(\d+)\.\s*(.*)/);
+      if (match) {
+        const num = parseInt(match[1], 10);
+        const cleanTitle = match[2].trim();
+        if (processedNums.has(num)) continue;
+        processedNums.add(num);
+
+        const container = el.tagName === 'STRONG' ? el.parentElement : el;
+        if (!container) continue;
+
+        const itemObj = {
+          number: num,
+          title: cleanTitle,
+          rawBlocks: [],
+          rawLinks: [],
+          images: [],
+        };
+
+        if (num === 1) {
+          let prev = container.previousElementSibling;
+          while (prev && !['H1', 'H2', 'H3', 'H4'].includes(prev.tagName)) {
+            const strongInPrev = prev.querySelector('strong');
+            if (strongInPrev && getText(strongInPrev).match(/^\d+\./)) break;
+            extractMedia(prev, itemObj, true);
+            prev = prev.previousElementSibling;
+          }
+        }
+
+        // Conservamos innerText para mantener los saltos de línea del User-Agent stylesheet
+        itemObj.rawBlocks.push({
+          text: container.innerText || container.textContent || '',
+          isFirst: true,
+        });
+        extractMedia(container, itemObj, false);
+
+        let sibling = container.nextElementSibling;
+        while (sibling && !['H1', 'H2', 'H3', 'H4'].includes(sibling.tagName)) {
+          const strongInSib = sibling.querySelector('strong');
+          if (strongInSib && getText(strongInSib).match(/^\d+\./)) break;
+          const sibLower = getText(sibling).toLowerCase();
+          if (sibLower.includes('seamos mejores maestros') || sibLower.includes('nuestra vida cristiana')) break;
+          itemObj.rawBlocks.push({
+            text: sibling.innerText || sibling.textContent || '',
+            isFirst: false,
+          });
+          extractMedia(sibling, itemObj, false);
+          sibling = sibling.nextElementSibling;
+        }
+
+        if (currentSection === 0) result.treasures.push(itemObj);
+        else if (currentSection === 1) result.ministry.push(itemObj);
+        else if (currentSection === 2) result.life.push(itemObj);
+      }
+    }
+
+    return result;
+  });
+
+  // Post-procesamiento puro en Node (testeable y consistente)
+  const finalizeSection = (rawItems) =>
+    rawItems.map((raw) => {
+      const extraParts = [];
+
+      for (const block of raw.rawBlocks) {
+        const lines = String(block.text || '').split('\n');
+        for (let l = 0; l < lines.length; l++) {
+          let line = lines[l].trim().replace(/\s{2,}/g, ' ');
+          if (!line) continue;
+
+          if (block.isFirst && l === 0) {
+            line = stripMidweekTitleFromFirstLine(line, raw.title);
+          }
+
+          line = line.replace(/\bRespuesta\b:?/gi, '').trim();
+          if (!line) continue;
+          if ((line.startsWith('¿') || line.endsWith('?')) && !line.startsWith('•')) {
+            line = '• ' + line;
+          }
+          extraParts.push(line);
+        }
+      }
+
+      const videos = [
+        ...new Set(
+          raw.rawLinks
+            .filter((entry) => isVideoLink(entry.href, entry.text))
+            .map((entry) => entry.href)
+        ),
+      ];
+
+      const uniqueImages = [];
+      const seenUrls = new Set();
+      for (const img of raw.images) {
+        if (img.url && !seenUrls.has(img.url)) {
+          seenUrls.add(img.url);
+          uniqueImages.push(img);
+        }
+      }
+
+      let extraInfo = extraParts.join('\n\n').trim();
+      let duration = null;
+
+      const timeMatch = extraInfo.match(/^\((\d+)\s*min(?:s)?\.?\)/i);
+      if (timeMatch) {
+        duration = timeMatch[1].trim();
+        extraInfo = extraInfo
+          .replace(timeMatch[0], '')
+          .trim()
+          .replace(/^[:\-]\s*/, '')
+          .trim();
+      }
+
+      return {
+        number: raw.number,
+        title: raw.title,
+        duration,
+        extra: extraInfo,
+        videos,
+        images: uniqueImages,
+      };
     });
+
+  return {
+    weekRange: rawData.weekRange,
+    bibleReading: rawData.bibleReading,
+    songs: rawData.songs,
+    treasures: finalizeSection(rawData.treasures),
+    ministry: finalizeSection(rawData.ministry),
+    life: finalizeSection(rawData.life),
+  };
 }
 
-module.exports = { scrapeWatchtowerLink, scrapeWatchtowerData, scrapeMidweekLink, scrapeMidweekData };
+module.exports = {
+  expandQuestionParagraphs,
+  stripMidweekTitleFromFirstLine,
+  isVideoLink,
+  scrapeWeeklyMeetingLinks,
+  scrapeWatchtowerLink,
+  scrapeMidweekLink,
+  scrapeWatchtowerData,
+  scrapeMidweekData,
+};

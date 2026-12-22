@@ -1,44 +1,77 @@
 # Content Pipeline
 
-Herramienta de procesamiento automatizado de información web, desarrollada con **Node.js**.
+Herramienta de procesamiento automatizado de información web y compilación de datos estáticos desarrollada con **Node.js**.
 
-El proyecto recopila información de fuentes web configuradas, procesa los datos obtenidos y genera archivos JSON estáticos para su posterior consulta e integración con otras aplicaciones.
+Recopila contenido diario y semanal, extrae fechas oficiales de próximas Conmemoraciones, compila y valida el banco de preguntas del Quiz desde el repositorio privado `jwwatch-database`, y genera archivos JSON estáticos optimizados para su publicación en **GitHub Pages**.
 
 ## Características
 
-- Recopilación automatizada de información.
-- Procesamiento y optimización de recursos multimedia.
-- Generación de archivos JSON.
-- Actualización periódica mediante GitHub Actions.
-- Publicación de los resultados mediante GitHub Pages.
+- Extracción de textos diarios y reuniones semanales (*La Atalaya* y *Vida y Ministerio*) con cálculo ISO-8601 en UTC y reintentos ante fallos transitorios.
+- Optimización de imágenes a WebP mediante **Sharp** con caché en memoria por corrida y concurrencia acotada.
+- Extracción automática de las próximas fechas de Conmemoración desde `jw.org` con respaldo secundario desde el texto diario.
+- Compilación, validación editorial/técnica y versionado del banco del Quiz (`/api/v1/quiz/`).
+- Publicación de hashes determinísticos (`contentHashes` y hashes por paquete del Quiz) para sincronización incremental desde la aplicación móvil.
+- Pruebas unitarias nativas (`node:test`) integradas en CI/CD.
 
 ## Tecnologías
 
-- Node.js
-- Puppeteer
-- Sharp
-- GitHub Actions
-- GitHub Pages
+- Node.js 24 LTS (compatible desde `>=22.12.0`)
+- Puppeteer v25
+- Sharp (libvips)
+- GitHub Actions & GitHub Pages
+
+## Estructura de salida (`output/`)
+
+```text
+output/
+├── daily_text_YYYYMMDD.json
+├── watchtower_YYYYMMDD.json
+├── midweek_YYYYMMDD.json
+├── system_metadata.json            # memorialDateId, memorial, contentHashes, quiz
+└── api/
+    └── v1/
+        └── quiz/
+            ├── manifest.json       # Categorías, paquetes publicados y hashes SHA-256
+            └── packs/
+                └── <pack_id>.json
+```
 
 ## Ejecución local
 
 Requisitos:
-- Node.js 20 o superior.
+- Node.js 24 LTS (o `>=22.12.0`).
 - Git.
 
 Instalación de dependencias:
 
 ```bash
-npm install
+npm ci
 ```
 
-Ejecución:
+Comandos disponibles:
 
 ```bash
+# Ejecutar el pipeline completo (scraper + conmemoración + compilación del Quiz)
 npm start
+
+# Ejecutar la suite de pruebas unitarias (100% offline)
+npm test
+
+# Compilar solo el Quiz usando una copia local de jwwatch-database
+npm run build:quiz -- --quiz-dir ../jwwatch-database/Quiz
+
+# Auditar todos los paquetes del Quiz incluyendo borradores (sin escribir archivos)
+npm run validate:quiz -- --quiz-dir ../jwwatch-database/Quiz --include-unpublished
 ```
 
-Los resultados generados estarán disponibles en el directorio `output/`.
+## Variables de entorno opcionales
+
+| Variable | Descripción |
+|---|---|
+| `QUIZ_DATA_DIR` | Ruta alternativa a la carpeta `Quiz/` de `jwwatch-database` (por defecto `./private_data/Quiz`). |
+| `REQUIRE_QUIZ_DATA` | Si es `true`, falla si no existe `QUIZ_DATA_DIR` (activo por defecto cuando `CI=true`). |
+| `MEMORIAL_DATES_URL` | Sobreescribe la URL HTTPS de `jw.org` para extraer fechas de próximas Conmemoraciones. |
+| `MALLOC_ARENA_MAX` | Recomendado en `2` en entornos Linux/glibc para reducir fragmentación de memoria con Sharp. |
 
 ## Licencia
 

@@ -7,6 +7,9 @@ node_modules/
 # Directorio de salida temporal
 output/
 
+# Datos privados clonados desde jwwatch-database
+private_data/
+
 # Archivos de IDEs y SO
 .vscode/
 .idea/

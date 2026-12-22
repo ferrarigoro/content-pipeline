@@ -1,152 +1,253 @@
 const { launchBrowser } = require('./config/puppeteer.config');
 const { scrapeDailyText } = require('./scrapers/dailyTextScraper');
-const { scrapeWatchtowerLink, scrapeWatchtowerData, scrapeMidweekLink, scrapeMidweekData } = require('./scrapers/meetingsScraper');
-const { scrapeSongs } = require('./scrapers/songsScraper');
-const { processMediaInBlocks, processMeetingItemsMedia } = require('./utils/mediaProcessor');
-const { saveJson } = require('./utils/fileSystem');
-const { exportQuestionBank } = require('./services/bankExporter');
+const {
+  scrapeWeeklyMeetingLinks,
+  scrapeWatchtowerData,
+  scrapeMidweekData,
+} = require('./scrapers/meetingsScraper');
+const {
+  resetSongsCache,
+  scrapeSongsMap,
+  resolveOrderedSongs,
+} = require('./scrapers/songsScraper');
+const {
+  scrapeMemorialDates,
+  extractMemorialFromDailyText,
+  buildMemorialMetadata,
+} = require('./scrapers/memorialScraper');
+const {
+  resetImageCache,
+  processMediaInBlocks,
+  processMeetingItemsMedia,
+} = require('./utils/mediaProcessor');
+const { configureLightweightPage } = require('./utils/browserHelper');
+const { getUtcDateWithOffset, getIsoWeekData } = require('./utils/dateUtils');
+const { cleanOutputDir, computeContentHash, saveJson } = require('./utils/fileSystem');
+const { compileQuizBank } = require('./services/quiz/compiler');
 
-function getWeekData(weekOffset = 0) {
-  const today = new Date();
-  const day = today.getDay();
-  const diff = today.getDate() - day + (day === 0 ? -6 : 1);
-  const monday = new Date(today.setDate(diff + (weekOffset * 7)));
+const DAILY_TEXT_START_OFFSET = -2;
+const DAILY_TEXT_END_OFFSET = 14;
+const DAILY_TEXT_CRITICAL_MAX_OFFSET = 3;
 
-  const year = monday.getFullYear();
-  const month = (monday.getMonth() + 1).toString().padStart(2, '0');
-  const date = monday.getDate().toString().padStart(2, '0');
-  const weekId = parseInt(`${year}${month}${date}`);
-
-  const firstDayOfYear = new Date(year, 0, 1);
-  const pastDaysOfYear = (monday - firstDayOfYear) / 86400000;
-  const weekNumber = Math.ceil((pastDaysOfYear + firstDayOfYear.getDay() + 1) / 7);
-
-  return { year, weekNumber, weekId };
-}
+const MEETINGS_START_WEEK_OFFSET = -1;
+const MEETINGS_END_WEEK_OFFSET = 4;
 
 async function main() {
-  console.log("Iniciando motor de extracción por lotes (Batch)...");
-  const browser = await launchBrowser();
+  console.log('Iniciando motor de extracción por lotes (Batch)...');
+
+  const runStartTime = new Date();
+  let browser = null;
 
   try {
+    await cleanOutputDir();
+    resetSongsCache();
+    resetImageCache();
+
+    browser = await launchBrowser();
     const page = await browser.newPage();
-    await page.setRequestInterception(true);
-    page.on('request', (req) => {
-      if (['image', 'stylesheet', 'font', 'media'].includes(req.resourceType())) req.abort();
-      else req.continue();
-    });
+    await configureLightweightPage(page);
 
-    // Añade este mapa de meses al principio de tu función main()
-    const monthMap = { "enero": "01", "febrero": "02", "marzo": "03", "abril": "04", "mayo": "05", "junio": "06", "julio": "07", "agosto": "08", "septiembre": "09", "octubre": "10", "noviembre": "11", "diciembre": "12" };
-    let extractedMemorialDateId = null;
+    const contentHashes = {};
+    const fallbackMemorialDates = [];
+    let fallbackMemorialSourceUrl = null;
 
     // ==========================================
-    // 1. LOTE DE TEXTOS DIARIOS (Próximos 15 días)
+    // 1. LOTE DE TEXTOS DIARIOS (Secuencial para respetar límites WAF)
     // ==========================================
-    for (let i = -2; i < 15; i++) {
-      const targetDate = new Date();
-      targetDate.setDate(targetDate.getDate() + i);
-
-      const year = targetDate.getFullYear();
-      const month = targetDate.getMonth() + 1;
-      const day = targetDate.getDate();
+    for (let i = DAILY_TEXT_START_OFFSET; i <= DAILY_TEXT_END_OFFSET; i++) {
+      const { year, month, day, dateId } = getUtcDateWithOffset(i, runStartTime);
       const dUrl = `https://wol.jw.org/es/wol/h/r4/lp-s/${year}/${month}/${day}`;
 
-      const dailyTextData = await scrapeDailyText(page, dUrl);
-      const dateId = parseInt(`${year}${month.toString().padStart(2, '0')}${day.toString().padStart(2, '0')}`);
-
-      // --- NUEVO: Intercepción de la fecha de la Conmemoración ---
-      // --- Proximamente añadiré la fecha de los próximos 3 años ---
-      if (!extractedMemorialDateId) {
-        const fullText = `${dailyTextData.scrapedDate} ${dailyTextData.scripture} ${dailyTextData.body} ${dailyTextData.additional || ''}`;
-        const memorialMatch = fullText.match(/FECHA DE LA CONMEMORACIÓN.*?(\d{1,2})\s+de\s+([a-z]+)/i);
-
-        if (memorialMatch) {
-          const mDay = memorialMatch[1].padStart(2, '0');
-          const mMonthStr = memorialMatch[2].toLowerCase();
-          const mMonth = monthMap[mMonthStr];
-
-          if (mMonth) {
-            extractedMemorialDateId = parseInt(`${year}${mMonth}${mDay}`);
-            console.log(`\n¡Fecha de Conmemoración detectada en el texto!: ${extractedMemorialDateId}`);
-          }
+      let dailyTextData;
+      try {
+        dailyTextData = await scrapeDailyText(page, dUrl);
+      } catch (err) {
+        if (i <= DAILY_TEXT_CRITICAL_MAX_OFFSET) {
+          throw err;
         }
+        console.warn(
+          `⚠️ No se pudo extraer texto diario futuro (${dateId}, offset +${i}); se omite sin bloquear el despliegue: ${err.message}`
+        );
+        continue;
       }
-      // -----------------------------------------------------------
 
-      await saveJson(`daily_text_${dateId}.json`, {
-        dateId, dateHeading: dailyTextData.scrapedDate, scriptureDetails: dailyTextData.scripture, body: dailyTextData.body, additionalInfo: dailyTextData.additional || null
+      // Fallback secundario: detección de Conmemoración en el texto diario
+      const detectedMemorial = extractMemorialFromDailyText({
+        dateId,
+        scrapedDate: dailyTextData.scrapedDate,
+        scripture: dailyTextData.scripture,
+        body: dailyTextData.body,
+        additional: dailyTextData.additional,
       });
+
+      if (detectedMemorial && !fallbackMemorialDates.some((d) => d.year === detectedMemorial.year)) {
+        fallbackMemorialDates.push(detectedMemorial);
+        if (!fallbackMemorialSourceUrl) {
+          fallbackMemorialSourceUrl = dUrl;
+        }
+        console.log(`\nFecha de Conmemoración detectada en texto diario (fallback): ${detectedMemorial.isoDate}`);
+      }
+
+      const dailyTextFile = `daily_text_${dateId}.json`;
+      const dailyTextModel = {
+        dateId,
+        dateHeading: dailyTextData.scrapedDate,
+        scriptureDetails: dailyTextData.scripture,
+        body: dailyTextData.body,
+        additionalInfo: dailyTextData.additional || null,
+      };
+      await saveJson(dailyTextFile, dailyTextModel);
+      contentHashes[dailyTextFile] = computeContentHash(dailyTextModel);
     }
 
     // ==========================================
     // 2. LOTE DE REUNIONES (1 semana pasada + actual + 4 semanas a futuro)
     // ==========================================
-    for (let w = -1; w < 5; w++) {
-      const { year, weekNumber, weekId } = getWeekData(w);
-      const meetingsUrl = `https://wol.jw.org/es/wol/meetings/r4/lp-s/${year}/${weekNumber}`;
-      console.log(`\nProcesando Semana ${weekNumber} (${year})...`);
+    for (let w = MEETINGS_START_WEEK_OFFSET; w <= MEETINGS_END_WEEK_OFFSET; w++) {
+      const { isoYear, weekNumber, weekId } = getIsoWeekData(w, runStartTime);
+      const meetingsUrl = `https://wol.jw.org/es/wol/meetings/r4/lp-s/${isoYear}/${weekNumber}`;
+      console.log(`\nProcesando Semana ISO ${weekNumber} (${isoYear}) [weekId=${weekId}]...`);
 
-      let weeklySongsRaw = [];
+      const weeklyLinks = await scrapeWeeklyMeetingLinks(page, meetingsUrl);
+
+      const wtSongsRaw = [];
+      const vymSongsRaw = [];
       let finalWtModel = null;
       let finalVymModel = null;
 
       // --- LA ATALAYA ---
-      const wtLinkData = await scrapeWatchtowerLink(page, meetingsUrl);
-      if (wtLinkData.hasArticle && wtLinkData.link) {
-        const wtData = await scrapeWatchtowerData(page, wtLinkData.link);
-        weeklySongsRaw.push(wtData.song1, wtData.song2);
+      if (weeklyLinks.watchtower.hasArticle && weeklyLinks.watchtower.link) {
+        const wtData = await scrapeWatchtowerData(page, weeklyLinks.watchtower.link);
+        if (wtData.song1) wtSongsRaw.push(wtData.song1);
+        if (wtData.song2) wtSongsRaw.push(wtData.song2);
         await processMediaInBlocks(page, wtData.contentBlocks);
         finalWtModel = {
-          weekId, weekRange: wtData.weekRange || wtLinkData.weekRange, hasArticle: true, articleLink: wtLinkData.link, title: wtData.title, themeScripture: wtData.themeScripture || null, theme: wtData.theme || null, source: wtData.source || null, articleContent: wtData.contentBlocks, reviewTitle: wtData.reviewTitle || null, reviewItems: wtData.reviewItems || null
+          weekId,
+          weekRange: wtData.weekRange || weeklyLinks.weekRange,
+          hasArticle: true,
+          articleLink: weeklyLinks.watchtower.link,
+          title: wtData.title,
+          themeScripture: wtData.themeScripture || null,
+          theme: wtData.theme || null,
+          source: wtData.source || null,
+          articleContent: wtData.contentBlocks,
+          reviewTitle: wtData.reviewTitle || null,
+          reviewItems: wtData.reviewItems || null,
         };
       } else {
-        finalWtModel = { weekId, weekRange: wtLinkData.weekRange || `Semana ${weekNumber}`, hasArticle: false };
+        finalWtModel = {
+          weekId,
+          weekRange: weeklyLinks.weekRange || `Semana ${weekNumber}`,
+          hasArticle: false,
+        };
       }
 
       // --- VIDA Y MINISTERIO ---
-      const vymLinkData = await scrapeMidweekLink(page, meetingsUrl);
-      if (vymLinkData.hasMeeting && vymLinkData.link) {
-        const vymData = await scrapeMidweekData(page, vymLinkData.link);
-        if (vymData.songs) weeklySongsRaw.push(...vymData.songs);
-        await processMeetingItemsMedia(page, vymData.treasures);
-        await processMeetingItemsMedia(page, vymData.ministry);
-        await processMeetingItemsMedia(page, vymData.life);
+      if (weeklyLinks.midweek.hasMeeting && weeklyLinks.midweek.link) {
+        const vymData = await scrapeMidweekData(page, weeklyLinks.midweek.link);
+        if (Array.isArray(vymData.songs)) vymSongsRaw.push(...vymData.songs);
+        await processMeetingItemsMedia(page, [
+          ...vymData.treasures,
+          ...vymData.ministry,
+          ...vymData.life,
+        ]);
         finalVymModel = {
-          weekId, weekRange: vymData.weekRange || wtLinkData.weekRange, meetingLink: vymLinkData.link, bibleReading: vymData.bibleReading || null, hasMeeting: true, treasuresItems: vymData.treasures, ministryItems: vymData.ministry, lifeItems: vymData.life
+          weekId,
+          weekRange: vymData.weekRange || weeklyLinks.weekRange,
+          meetingLink: weeklyLinks.midweek.link,
+          bibleReading: vymData.bibleReading || null,
+          hasMeeting: true,
+          treasuresItems: vymData.treasures,
+          ministryItems: vymData.ministry,
+          lifeItems: vymData.life,
         };
       } else {
-        finalVymModel = { weekId, weekRange: vymLinkData.weekRange || `Semana ${weekNumber}`, hasMeeting: false };
+        finalVymModel = {
+          weekId,
+          weekRange: weeklyLinks.weekRange || `Semana ${weekNumber}`,
+          hasMeeting: false,
+        };
       }
 
-      // --- CANCIONES Y ENSAMBLAJE FINAL ---
-      const processedSongs = await scrapeSongs(page, weeklySongsRaw);
-      if (finalWtModel && finalWtModel.hasArticle) finalWtModel.songs = processedSongs ? processedSongs.filter(s => weeklySongsRaw.slice(0, 2).map(r => r.replace(/\D/g, '')).includes(s.number)) : null;
-      if (finalVymModel && finalVymModel.hasMeeting) finalVymModel.songs = processedSongs ? processedSongs.filter(s => weeklySongsRaw.slice(2).map(r => r.replace(/\D/g, '')).includes(s.number)) : null;
+      // --- CANCIONES (con caché en memoria y orden exacto por reunión) ---
+      const songsMap = await scrapeSongsMap(page, [...wtSongsRaw, ...vymSongsRaw]);
+      if (finalWtModel && finalWtModel.hasArticle) {
+        finalWtModel.songs = resolveOrderedSongs(wtSongsRaw, songsMap);
+      }
+      if (finalVymModel && finalVymModel.hasMeeting) {
+        finalVymModel.songs = resolveOrderedSongs(vymSongsRaw, songsMap);
+      }
 
-      if (finalWtModel) await saveJson(`watchtower_${weekId}.json`, finalWtModel);
-      if (finalVymModel) await saveJson(`midweek_${weekId}.json`, finalVymModel);
+      if (finalWtModel) {
+        const wtFile = `watchtower_${weekId}.json`;
+        await saveJson(wtFile, finalWtModel);
+        contentHashes[wtFile] = computeContentHash(finalWtModel);
+      }
+      if (finalVymModel) {
+        const vymFile = `midweek_${weekId}.json`;
+        await saveJson(vymFile, finalVymModel);
+        contentHashes[vymFile] = computeContentHash(finalVymModel);
+      }
     }
 
     // ==========================================
-    // 3. EXPORTACIÓN
+    // 3. FECHAS DE PRÓXIMAS CONMEMORACIONES (jw.org + fallback)
     // ==========================================
+    let primaryMemorialDates = [];
+    let primaryMemorialSourceUrl;
     try {
-      await saveJson('system_metadata.json', {
-        memorialDateId: extractedMemorialDateId
-      });
-
-      console.log("\nProcesando exportación del banco de preguntas...");
-      await exportQuestionBank();
-    } catch (e) {
-      console.error("❌ Error exportando el banco de preguntas:", e);
+      console.log('\nExtrayendo fechas oficiales de próximas Conmemoraciones...');
+      const memorialScrape = await scrapeMemorialDates(browser);
+      primaryMemorialDates = memorialScrape.dates;
+      primaryMemorialSourceUrl = memorialScrape.sourceUrl;
+    } catch (memorialError) {
+      console.warn(
+        `⚠️ No se pudieron obtener las fechas de Conmemoración desde jw.org (se usará fallback si está disponible): ${memorialError.message}`
+      );
     }
 
+    const memorialMetadata = buildMemorialMetadata({
+      primaryDates: primaryMemorialDates,
+      fallbackDates: fallbackMemorialDates,
+      sourceUrl: primaryMemorialSourceUrl,
+      fallbackSourceUrl: fallbackMemorialSourceUrl,
+      referenceDate: runStartTime,
+    });
+
+    // ==========================================
+    // 4. EXPORTACIÓN DEL QUIZ Y METADATOS
+    // ==========================================
+    console.log('\nProcesando compilación del banco de preguntas (Quiz)...');
+    const quizResult = await compileQuizBank();
+
+    const sortedContentHashes = Object.fromEntries(
+      Object.entries(contentHashes).sort(([a], [b]) => a.localeCompare(b, 'en'))
+    );
+
+    const systemMetadata = {
+      memorialDateId: memorialMetadata.memorialDateId,
+      memorial: memorialMetadata.memorial,
+      contentHashes: sortedContentHashes,
+    };
+    if (!quizResult.skipped && quizResult.metadataSummary) {
+      systemMetadata.quiz = quizResult.metadataSummary;
+    }
+
+    await saveJson('system_metadata.json', systemMetadata);
   } catch (error) {
-    console.error("Error crítico durante la extracción:", error);
+    console.error('Error crítico durante la extracción:', error);
+    process.exitCode = 1;
   } finally {
-    await browser.close();
-    console.log("Proceso de Lote (Batch) finalizado exitosamente.");
+    if (browser) {
+      await browser.close().catch((closeErr) => {
+        console.warn('⚠️ Error cerrando navegador:', closeErr.message);
+      });
+    }
+    if (process.exitCode) {
+      console.error('Proceso de Lote (Batch) finalizado con errores. Se aborta el despliegue.');
+    } else {
+      console.log('Proceso de Lote (Batch) finalizado exitosamente.');
+    }
   }
 }
 
