@@ -4,18 +4,19 @@ const MAX_PARAGRAPH_RANGE_SPAN = 50;
 const MAX_PARAGRAPH_NUMBER = 200;
 
 /**
- * Resuelve el texto descriptivo (caption) de una imagen priorizando el pie de foto
- * editorial (<figcaption>) y usando el atributo accesible alt como respaldo.
+ * Resuelve la descripción de una imagen para el campo `caption`, priorizando el texto
+ * alternativo accesible (`alt`, leído por lectores de pantalla con detalles visuales ricos)
+ * y usando el epígrafe (`<figcaption>`) como respaldo cuando `alt` está vacío o ausente.
  */
-function resolveImageCaption(figcaptionText, altText) {
+function resolveImageCaption(altText, figcaptionText) {
   const clean = (value) =>
     typeof value === 'string' ? value.replace(/[\s\u00A0]+/g, ' ').trim() : '';
 
-  const fig = clean(figcaptionText);
-  if (fig) return fig;
-
   const alt = clean(altText);
   if (alt) return alt;
+
+  const fig = clean(figcaptionText);
+  if (fig) return fig;
 
   return null;
 }
@@ -355,7 +356,7 @@ async function scrapeWatchtowerData(page, url) {
       return {
         type: 'image',
         url: block.url,
-        caption: resolveImageCaption(block.figcaption, block.alt),
+        caption: resolveImageCaption(block.alt, block.figcaption),
       };
     }
     return block;
@@ -592,7 +593,7 @@ async function scrapeMidweekData(page, url) {
           uniqueImages.push({
             type: 'image',
             url: img.url,
-            caption: resolveImageCaption(img.figcaption, img.alt),
+            caption: resolveImageCaption(img.alt, img.figcaption),
           });
         }
       }

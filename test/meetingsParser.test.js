@@ -55,22 +55,22 @@ describe('meetingsScraper - helpers puros', () => {
     assert.equal(isVideoLink('https://wol.jw.org/es/wol/b/r4/lp-s/nwtsty/26/9', 'Ezequiel 9:1-11'), false);
   });
 
-  it('resuelve captions priorizando figcaption, usando alt como respaldo y limpiando NBSP', () => {
+  it('resuelve captions priorizando la descripción accesible (alt), usando figcaption como respaldo y limpiando NBSP', () => {
     assert.equal(
       resolveImageCaption(
-        '  Pensar en lo que sucederá\u00A0antes del Armagedón.  ',
-        'Texto alternativo secundario'
+        'Imágenes que muestran a un matrimonio: 1.\u00A0Una iglesia en llamas. 2.\u00A0El\u00A0edificio de la ONU.',
+        'Pensar en lo que sucederá antes del Armagedón nos motivará a predicar con entusiasmo.'
       ),
-      'Pensar en lo que sucederá antes del Armagedón.'
+      'Imágenes que muestran a un matrimonio: 1. Una iglesia en llamas. 2. El edificio de la ONU.'
     );
     assert.equal(
       resolveImageCaption(
         '',
-        'Imágenes de siervos de Dios: 1.\u00A0El\u00A0envejecido Daniel.'
+        '  Jehová nunca se olvida de sus amigos\u00A0(mira los párrafos 8 y 9).  '
       ),
-      'Imágenes de siervos de Dios: 1. El envejecido Daniel.'
+      'Jehová nunca se olvida de sus amigos (mira los párrafos 8 y 9).'
     );
-    assert.equal(resolveImageCaption(null, '   '), null);
+    assert.equal(resolveImageCaption('   ', null), null);
     assert.equal(resolveImageCaption(undefined, undefined), null);
   });
 });
