@@ -1,6 +1,7 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 const {
+  resolveImageCaption,
   expandQuestionParagraphs,
   stripMidweekTitleFromFirstLine,
   isVideoLink,
@@ -52,5 +53,24 @@ describe('meetingsScraper - helpers puros', () => {
       true
     );
     assert.equal(isVideoLink('https://wol.jw.org/es/wol/b/r4/lp-s/nwtsty/26/9', 'Ezequiel 9:1-11'), false);
+  });
+
+  it('resuelve captions priorizando figcaption, usando alt como respaldo y limpiando NBSP', () => {
+    assert.equal(
+      resolveImageCaption(
+        '  Pensar en lo que sucederá\u00A0antes del Armagedón.  ',
+        'Texto alternativo secundario'
+      ),
+      'Pensar en lo que sucederá antes del Armagedón.'
+    );
+    assert.equal(
+      resolveImageCaption(
+        '',
+        'Imágenes de siervos de Dios: 1.\u00A0El\u00A0envejecido Daniel.'
+      ),
+      'Imágenes de siervos de Dios: 1. El envejecido Daniel.'
+    );
+    assert.equal(resolveImageCaption(null, '   '), null);
+    assert.equal(resolveImageCaption(undefined, undefined), null);
   });
 });

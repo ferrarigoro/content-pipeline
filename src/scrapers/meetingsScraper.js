@@ -4,6 +4,23 @@ const MAX_PARAGRAPH_RANGE_SPAN = 50;
 const MAX_PARAGRAPH_NUMBER = 200;
 
 /**
+ * Resuelve el texto descriptivo (caption) de una imagen priorizando el pie de foto
+ * editorial (<figcaption>) y usando el atributo accesible alt como respaldo.
+ */
+function resolveImageCaption(figcaptionText, altText) {
+  const clean = (value) =>
+    typeof value === 'string' ? value.replace(/[\s\u00A0]+/g, ' ').trim() : '';
+
+  const fig = clean(figcaptionText);
+  if (fig) return fig;
+
+  const alt = clean(altText);
+  if (alt) return alt;
+
+  return null;
+}
+
+/**
  * Expande prefijos numéricos de preguntas de La Atalaya (ej. "1-3.", "4, 5.", "1–3, 5.")
  * con límites defensivos para evitar expansiones descontroladas ante texto anómalo.
  */
@@ -183,6 +200,15 @@ async function scrapeWatchtowerData(page, url) {
 
   const rawData = await page.evaluate(() => {
     const getText = (el) => (el ? (el.innerText || el.textContent || '').trim() : '');
+    const getCleanCaptionText = (el) => {
+      if (!el) return '';
+      const clone = el.cloneNode(true);
+      const footnotes = clone.querySelectorAll('a.fn, sup.fn');
+      for (let f = 0; f < footnotes.length; f++) {
+        footnotes[f].remove();
+      }
+      return (clone.textContent || '').replace(/[\s\u00A0]+/g, ' ').trim();
+    };
     const songPattern = /canci[oó]n\s+\d+/i;
 
     const articleContainer =
@@ -281,13 +307,15 @@ async function scrapeWatchtowerData(page, url) {
         if (img) {
           const src = img.src || img.getAttribute('data-img-uri') || '';
           const figcaption = el.querySelector('figcaption');
-          const captionText = figcaption ? getText(figcaption) : null;
+          const figcaptionText = figcaption ? getCleanCaptionText(figcaption) : '';
+          const altText = img.getAttribute('alt') || '';
 
           if (src) {
             blocks.push({
               type: 'image',
               url: src,
-              caption: captionText,
+              figcaption: figcaptionText,
+              alt: altText,
             });
           }
         }
@@ -314,13 +342,20 @@ async function scrapeWatchtowerData(page, url) {
     };
   });
 
-  // Expandir los números de párrafo en Node con nuestra función pura y testeada
+  // Expandir los números de párrafo y normalizar captions en Node con funciones puras y testeadas
   rawData.contentBlocks = rawData.contentBlocks.map((block) => {
     if (block.type === 'question') {
       return {
         type: 'question',
         paragraphs: expandQuestionParagraphs(block.content),
         content: block.content,
+      };
+    }
+    if (block.type === 'image') {
+      return {
+        type: 'image',
+        url: block.url,
+        caption: resolveImageCaption(block.figcaption, block.alt),
       };
     }
     return block;
@@ -337,6 +372,29 @@ async function scrapeMidweekData(page, url) {
     const getText = (el) =>
       el ? (el.innerText || el.textContent || '').replace(/[\s\u00A0]+/g, ' ').trim() : '';
 
+    const getCleanCaptionText = (el) => {
+      if (!el) return '';
+      const clone = el.cloneNode(true);
+      const footnotes = clone.querySelectorAll('a.fn, sup.fn');
+      for (let f = 0; f < footnotes.length; f++) {
+        footnotes[f].remove();
+      }
+      return (clone.textContent || '').replace(/[\s\u00A0]+/g, ' ').trim();
+    };
+
+    const getBlockTextWithoutFigures = (el) => {
+      if (!el || el.tagName === 'FIGURE') return '';
+      if (!el.querySelector('figure')) {
+        return el.innerText || el.textContent || '';
+      }
+      const clone = el.cloneNode(true);
+      const figures = clone.querySelectorAll('figure');
+      for (let f = 0; f < figures.length; f++) {
+        figures[f].remove();
+      }
+      return (clone.textContent || '').trim();
+    };
+
     function extractMedia(element, obj, prepend) {
       if (!element) return;
       const links = element.querySelectorAll('a');
@@ -350,10 +408,19 @@ async function scrapeMidweekData(page, url) {
       }
       const imgs = element.querySelectorAll('img');
       for (let i = 0; i < imgs.length; i++) {
-        const src = imgs[i].src || imgs[i].getAttribute('data-img-uri');
+        const img = imgs[i];
+        const src = img.src || img.getAttribute('data-img-uri');
         if (src) {
-          if (prepend) obj.images.unshift({ type: 'image', url: src });
-          else obj.images.push({ type: 'image', url: src });
+          const figure = img.closest('figure');
+          const figcaptionEl = figure ? figure.querySelector('figcaption') : null;
+          const entry = {
+            type: 'image',
+            url: src,
+            figcaption: figcaptionEl ? getCleanCaptionText(figcaptionEl) : '',
+            alt: img.getAttribute('alt') || '',
+          };
+          if (prepend) obj.images.unshift(entry);
+          else obj.images.push(entry);
         }
       }
     }
@@ -450,10 +517,13 @@ async function scrapeMidweekData(page, url) {
         }
 
         // Conservamos innerText para mantener los saltos de línea del User-Agent stylesheet
-        itemObj.rawBlocks.push({
-          text: container.innerText || container.textContent || '',
-          isFirst: true,
-        });
+        const firstBlockText = getBlockTextWithoutFigures(container);
+        if (firstBlockText) {
+          itemObj.rawBlocks.push({
+            text: firstBlockText,
+            isFirst: true,
+          });
+        }
         extractMedia(container, itemObj, false);
 
         let sibling = container.nextElementSibling;
@@ -462,10 +532,13 @@ async function scrapeMidweekData(page, url) {
           if (strongInSib && getText(strongInSib).match(/^\d+\./)) break;
           const sibLower = getText(sibling).toLowerCase();
           if (sibLower.includes('seamos mejores maestros') || sibLower.includes('nuestra vida cristiana')) break;
-          itemObj.rawBlocks.push({
-            text: sibling.innerText || sibling.textContent || '',
-            isFirst: false,
-          });
+          const siblingText = getBlockTextWithoutFigures(sibling);
+          if (siblingText) {
+            itemObj.rawBlocks.push({
+              text: siblingText,
+              isFirst: false,
+            });
+          }
           extractMedia(sibling, itemObj, false);
           sibling = sibling.nextElementSibling;
         }
@@ -516,7 +589,11 @@ async function scrapeMidweekData(page, url) {
       for (const img of raw.images) {
         if (img.url && !seenUrls.has(img.url)) {
           seenUrls.add(img.url);
-          uniqueImages.push(img);
+          uniqueImages.push({
+            type: 'image',
+            url: img.url,
+            caption: resolveImageCaption(img.figcaption, img.alt),
+          });
         }
       }
 
@@ -554,6 +631,7 @@ async function scrapeMidweekData(page, url) {
 }
 
 module.exports = {
+  resolveImageCaption,
   expandQuestionParagraphs,
   stripMidweekTitleFromFirstLine,
   isVideoLink,
