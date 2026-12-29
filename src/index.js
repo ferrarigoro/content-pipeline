@@ -16,6 +16,7 @@ const {
   extractMemorialFromDailyText,
   buildMemorialMetadata,
 } = require('./scrapers/memorialScraper');
+const { scrapeWhatsNew } = require('./scrapers/whatsNewScraper');
 const {
   resetImageCache,
   processMediaInBlocks,
@@ -233,7 +234,25 @@ async function main() {
     });
 
     // ==========================================
-    // 4. EXPORTACIÓN DEL QUIZ Y METADATOS
+    // 4. LO NUEVO (VIDEOS Y ARTÍCULOS DE jw.org)
+    // ==========================================
+    try {
+      console.log('\nExtrayendo sección "Lo nuevo" (videos y artículos) desde jw.org...');
+      const whatsNewResult = await scrapeWhatsNew(browser);
+      const whatsNewFile = 'whats_new.json';
+      const whatsNewModel = {
+        items: whatsNewResult.items,
+      };
+      await saveJson(whatsNewFile, whatsNewModel);
+      contentHashes[whatsNewFile] = computeContentHash(whatsNewModel);
+    } catch (whatsNewError) {
+      console.warn(
+        `⚠️ No se pudo extraer "Lo nuevo" desde jw.org; se omite sin bloquear el despliegue: ${whatsNewError.message}`
+      );
+    }
+
+    // ==========================================
+    // 5. EXPORTACIÓN DEL QUIZ Y METADATOS
     // ==========================================
     console.log('\nProcesando compilación del banco de preguntas (Quiz)...');
     const quizResult = await compileQuizBank();

@@ -1,11 +1,22 @@
 name: JW Scraper & Deploy to Pages
 
 on:
-  # Se ejecuta automáticamente TODOS LOS DÍAS a las 03:00 UTC
+  # 03:00 UTC: corrida completa diaria
+  # 15:00 UTC (+12 h): actualización ligera solo de "Lo nuevo" (despliega solo si hubo cambios)
   schedule:
     - cron: '0 3 * * *'
-  # Permite ejecutar el script manualmente
+    - cron: '0 15 * * *'
+  # Permite ejecutar el script manualmente en modo completo o solo "Lo nuevo"
   workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Modo de ejecución'
+        required: true
+        default: 'full'
+        type: choice
+        options:
+          - full
+          - whats-new-only
 
 permissions:
   contents: read
@@ -20,6 +31,8 @@ jobs:
   scrape:
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    outputs:
+      should_deploy: ${{ steps.deploy_gate.outputs.should_deploy }}
     env:
       MALLOC_ARENA_MAX: '2'
     steps:
@@ -28,13 +41,29 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Descargar Banco de Preguntas Privado
-        uses: actions/checkout@v7
+      - name: Determinar modo de ejecución y fecha UTC
+        id: run_config
+        env:
+          EVENT_SCHEDULE: ${{ github.event.schedule }}
+          DISPATCH_MODE: ${{ inputs.mode }}
+        run: |
+          UTC_DATE="$(date -u +%Y-%m-%d)"
+          echo "utc_date=${UTC_DATE}" >> "$GITHUB_OUTPUT"
+          if [ "$EVENT_SCHEDULE" = "0 15 * * *" ] || [ "$DISPATCH_MODE" = "whats-new-only" ]; then
+            echo "requested_mode=whats-new-only" >> "$GITHUB_OUTPUT"
+          else
+            echo "requested_mode=full" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Restaurar output/ del día desde caché (modo solo Lo nuevo)
+        id: restore_output
+        if: steps.run_config.outputs.requested_mode == 'whats-new-only'
+        uses: actions/cache/restore@v5
         with:
-          repository: ferrarigoro/jwwatch-database
-          token: ${{ secrets.DATA_REPO_TOKEN }}
-          path: private_data
-          persist-credentials: false
+          path: ./output
+          key: pages-output-${{ steps.run_config.outputs.utc_date }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            pages-output-${{ steps.run_config.outputs.utc_date }}-
 
       - name: Configurar Node.js
         uses: actions/setup-node@v7
@@ -42,25 +71,79 @@ jobs:
           node-version: '24'
           cache: 'npm'
 
+      - name: Validar integridad del caché de output/
+        id: cache_check
+        if: steps.run_config.outputs.requested_mode == 'whats-new-only'
+        run: node src/scripts/updateWhatsNew.js --check-cache
+
+      - name: Resolver modo efectivo de corrida
+        id: effective_mode
+        env:
+          REQUESTED_MODE: ${{ steps.run_config.outputs.requested_mode }}
+          NEEDS_FULL_RUN: ${{ steps.cache_check.outputs.needs_full_run }}
+        run: |
+          if [ "$REQUESTED_MODE" = "whats-new-only" ] && [ "$NEEDS_FULL_RUN" = "false" ]; then
+            echo "mode=whats-new-only" >> "$GITHUB_OUTPUT"
+          else
+            echo "mode=full" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Descargar Banco de Preguntas Privado
+        if: steps.effective_mode.outputs.mode == 'full'
+        uses: actions/checkout@v7
+        with:
+          repository: ferrarigoro/jwwatch-database
+          token: ${{ secrets.DATA_REPO_TOKEN }}
+          path: private_data
+          persist-credentials: false
+
       - name: Instalar dependencias
         run: npm ci
 
       - name: Ejecutar pruebas unitarias
         run: npm test
 
-      - name: Ejecutar Scraper y Compilador del Quiz
+      - name: Ejecutar Scraper Completo y Compilador del Quiz
+        if: steps.effective_mode.outputs.mode == 'full'
         run: npm start
 
+      - name: Actualizar únicamente "Lo nuevo"
+        id: whats_new_update
+        if: steps.effective_mode.outputs.mode == 'whats-new-only'
+        run: npm run update:whats-new
+
+      - name: Decidir si corresponde desplegar a GitHub Pages
+        id: deploy_gate
+        env:
+          EFFECTIVE_MODE: ${{ steps.effective_mode.outputs.mode }}
+          WHATS_NEW_SHOULD_DEPLOY: ${{ steps.whats_new_update.outputs.should_deploy }}
+        run: |
+          if [ "$EFFECTIVE_MODE" = "full" ] || [ "$WHATS_NEW_SHOULD_DEPLOY" = "true" ]; then
+            echo "should_deploy=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_deploy=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Guardar output/ en caché para actualizaciones ligeras del día
+        if: steps.deploy_gate.outputs.should_deploy == 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ./output
+          key: pages-output-${{ steps.run_config.outputs.utc_date }}-${{ github.run_id }}-${{ github.run_attempt }}
+
       - name: Configurar GitHub Pages
+        if: steps.deploy_gate.outputs.should_deploy == 'true'
         uses: actions/configure-pages@v6
 
       - name: Subir artefacto (Carpeta Output)
+        if: steps.deploy_gate.outputs.should_deploy == 'true'
         uses: actions/upload-pages-artifact@v5
         with:
           path: './output'
 
   deploy:
     needs: scrape
+    if: needs.scrape.outputs.should_deploy == 'true'
     timeout-minutes: 10
     environment:
       name: github-pages

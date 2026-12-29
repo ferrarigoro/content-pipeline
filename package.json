@@ -8,6 +8,7 @@
   },
   "scripts": {
     "start": "node src/index.js",
+    "update:whats-new": "node src/scripts/updateWhatsNew.js",
     "build:quiz": "node src/scripts/buildQuiz.js",
     "validate:quiz": "node src/scripts/buildQuiz.js --dry-run",
     "sync:songs": "node src/scripts/syncSongsCatalog.js",
